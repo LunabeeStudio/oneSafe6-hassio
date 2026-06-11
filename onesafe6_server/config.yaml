@@ -1,21 +1,24 @@
-# Home Assistant App manifest for the oneSafe 6 sync server.
+# Home Assistant App manifest for the oneSafe 6 server.
 #
-# This is the tracer-bullet slice: the sync server alone, on a published port,
-# running a hand-staged fat JAR mounted from the App's config folder. No admin
-# process yet (that's a later slice — do not add ingress / admin options here).
+# This App now runs BOTH processes of the server in one container: the sync
+# server on a published port (8080), and the read-only admin backoffice behind
+# Home Assistant Ingress (no published port). Both run from hand-staged fat JARs
+# mounted from the App's config folder (/config/server.jar + /config/server-admin.jar),
+# each supervised by its own s6 longrun.
 
-name: oneSafe 6 Sync Server
-# Pinned version. Bump on any change to this package (Dockerfile / run script /
-# manifest). It is independent of the server JAR's own version: the JAR is
-# mounted, not baked, so "update the server" is "overwrite server.jar + Restart"
+name: oneSafe 6 Server
+# Pinned version. Bump on any change to this package (Dockerfile / run scripts /
+# manifest). It is independent of the server JARs' own versions: the JARs are
+# mounted, not baked, so "update the server" is "overwrite the .jar + Restart"
 # and does NOT require bumping this or rebuilding the image.
-version: "0.1.0"
+version: "0.2.0"
 slug: onesafe6_server
 description: >-
-  Self-hosted oneSafe 6 sync server. Stores already-encrypted item blobs and
-  serves them back to your other devices. Build the fat JAR on a toolchain
-  machine, drop it in this App's config folder as server.jar, set jwt_secret,
-  and start.
+  Self-hosted oneSafe 6 server: a sync server that stores already-encrypted item
+  blobs and serves them back to your other devices, plus a read-only admin
+  dashboard exposed through Home Assistant Ingress. Build the two fat JARs on a
+  toolchain machine, drop them in this App's config folder as server.jar and
+  server-admin.jar, set jwt_secret + admin_password, and start.
 
 # aarch64-only: this is the architecture of the Home Assistant OS boxes we
 # target (Pi-class / ARM64). build.yaml pins a matching base image.
@@ -23,34 +26,73 @@ arch:
   - aarch64
 
 # init: false — the Home Assistant base image already provides s6-overlay v3 as
-# the container entrypoint (it boots our `onesafe-server` longrun). Setting this
-# to true would make the Supervisor inject its own legacy init and break the s6
-# service tree.
+# the container entrypoint (it boots our `onesafe-server` + `onesafe-admin`
+# longruns). Setting this to true would make the Supervisor inject its own legacy
+# init and break the s6 service tree.
 init: false
 
-# Publish the server's fixed container port (8080) to the host. The default host
-# port is 8080; the operator can remap it in the App's Network panel without
+# boot: auto is the Home Assistant default, but we set it explicitly: this App
+# hosts the sync server other devices depend on, so it must come up on every HA
+# boot without the operator pressing Start.
+boot: auto
+
+# Supervisor watchdog: probe the sync server's container port and auto-restart
+# the App if it stops answering. [HOST] is templated by the Supervisor to the
+# App's own address, so this watches the in-container 8080 the sync server binds.
+# (The admin has no watchdog — it lives behind Ingress and self-heals via s6.)
+watchdog: "tcp://[HOST]:8080"
+
+# Publish the sync server's fixed container port (8080) to the host. The default
+# host port is 8080; the operator can remap it in the App's Network panel without
 # touching this file. The server always listens on 8080 inside the container
 # (application.yaml), so only the host side is variable.
+#
+# NOTE: there is deliberately NO 8081 entry here — the admin backoffice is
+# reachable ONLY via Ingress (see below), never on a published host port.
 ports:
   "8080/tcp": 8080
 ports_description:
   "8080/tcp": oneSafe 6 sync API (point your oneSafe client at http://<ha-host>:<host-port>)
 
+# Expose the admin backoffice through Home Assistant Ingress: HA proxies it on
+# its own authenticated, TLS-terminated origin and shows it as a sidebar panel —
+# no published admin port. `ingress_port` is the in-container port the admin Ktor
+# server binds (8081, pinned by the onesafe-admin run script via $PORT). The Wasm
+# SPA loads its assets and calls its API with relative, same-origin URLs, so it
+# works under the Ingress path prefix with no code change to :server-admin.
+ingress: true
+ingress_port: 8081
+# Sidebar entry for the Ingress panel.
+panel_icon: mdi:safe-square-outline
+panel_title: oneSafe Admin
+
 # `addon_config:rw` gives this App a private, writable config folder mounted at
-# /config in-container. The operator stages the fat JAR there as server.jar; on
-# the host it is reachable via the Samba / SSH add-on at
-# addon_configs/onesafe6_server/. The s6 run script execs /config/server.jar.
+# /config in-container. The operator stages the two fat JARs there as server.jar
+# and server-admin.jar; on the host they are reachable via the Samba / SSH add-on
+# at addon_configs/onesafe6_server/. The s6 run scripts exec /config/server.jar
+# and /config/server-admin.jar respectively.
 map:
   - addon_config:rw
 
-# Operator-facing options. `jwt_secret` is the HMAC secret the server uses to
-# sign JWTs; the run script maps it onto the ONESAFE_JWT_SECRET env var the
-# server actually reads, and runs the server in prod mode so a non-empty value
-# is mandatory (an empty one is caught with an actionable fatal log).
+# Operator-facing options.
+#   jwt_secret    — HMAC secret the sync server uses to sign JWTs; the sync run
+#                   script maps it onto ONESAFE_JWT_SECRET and runs prod mode so a
+#                   non-empty value is mandatory.
+#   admin_password — HTTP Basic password for the read-only admin dashboard
+#                   (username is always "admin"); the admin run script maps it onto
+#                   ONESAFE_ADMIN_PASSWORD, also mandatory in prod mode.
+#   allow_decrypt  — opt-in "decrypt a safe" capability, default off. When true it
+#                   maps to ONESAFE_ADMIN_ALLOW_DECRYPT and the admin exposes vault
+#                   ciphertext to offline master-password brute-force by any
+#                   admin-Basic holder (the run script logs a warning). Leave off
+#                   unless you understand the exposure.
 options:
   jwt_secret: ""
+  admin_password: ""
+  allow_decrypt: false
 schema:
   # `password` renders a masked input in the UI and keeps the secret out of
   # plain sight in the App configuration screen.
   jwt_secret: password
+  admin_password: password
+  allow_decrypt: bool

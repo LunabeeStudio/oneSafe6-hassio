@@ -1,0 +1,141 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+#
+# s6-overlay v3 longrun: the oneSafe 6 read-only admin backoffice.
+#
+# This is the SECOND foreground process of the App (the first is the sync server
+# longrun next door). It runs the admin Ktor backend (:oneSafe6_server:server-admin)
+# from a fat JAR that is NOT baked into the image — the operator stages it by hand,
+# exactly like the sync JAR. See the App's Dockerfile for the why; the short
+# version is that the oneSafe6 monorepo can't build the JAR inside a clean
+# JDK-only container (Gradle needs the full Android SDK just to configure), so the
+# JAR is mounted in at runtime.
+#
+# The admin opens the SAME /data SQLite DB the sync server writes, but read-only
+# (?mode=ro): it never writes, and it serves the existing Compose/Wasm dashboard.
+# It is reachable only via Home Assistant Ingress (config.yaml `ingress: true`),
+# never on a published port — HA terminates TLS and gates it behind its own auth,
+# then the admin's own HTTP Basic prompt appears once inside the panel.
+#
+# Where the JAR comes from:
+#   1. On a machine with the full JDK 21 + Android SDK toolchain, build it:
+#        ./gradlew :oneSafe6_server:server-admin:buildFatJar   # -> oneSafe6_server/server-admin/build/libs/*-all.jar
+#      (the fat JAR already bundles the Kotlin/Wasm Compose SPA under web/).
+#   2. Copy that *-all.jar into this App's config folder, renamed to server-admin.jar.
+#      The `addon_config:rw` map (see config.yaml) mounts that folder at /config
+#      in-container; on the Home Assistant host the same folder is reachable over
+#      the Samba / SSH add-on at  addon_configs/onesafe6_server/server-admin.jar .
+#   3. Set the `admin_password` option in the App's Configuration tab, then Start.
+#
+# Updating the admin is therefore just "overwrite server-admin.jar + Restart" — no
+# image rebuild, because the JAR was never in the image.
+#
+# As an s6 longrun the process MUST stay in the foreground, so this script ends
+# with `exec java ...` (no &, no daemonising). When java exits, s6 restarts it —
+# independently of the sync server longrun, so killing one does not affect the other.
+
+# Path to the mounted admin fat JAR. /config is the `addon_config:rw` mount.
+readonly JAR=/config/server-admin.jar
+
+# The DB file the admin opens read-only. The sync server creates it on first
+# start under /data; the admin fails fast if it is absent, so we wait for it
+# below (see the readiness gate).
+readonly DB=/data/onesafe.db
+
+# ----------------------------------------------------------------------------
+# Fail-fast preconditions.
+#
+# Two things must be true before the admin can usefully start: the JAR has to be
+# staged, and an admin_password has to be configured (the admin forces a prod
+# startup check below that hard-aborts without it). If either is missing we log
+# ONE actionable line telling the operator exactly what to do, then throttle and
+# exit non-zero. s6 will retry the service on a timer — exiting (rather than
+# spinning) keeps it from a tight crash loop, and the service self-heals the
+# moment the JAR is dropped in / the password is set, with no manual restart.
+#
+# The ~30s sleep is the throttle: it bounds the retry rate so the supervisor log
+# isn't flooded while the operator is still copying the file over Samba.
+# ----------------------------------------------------------------------------
+
+if ! bashio::fs.file_exists "${JAR}"; then
+    bashio::log.fatal \
+        "Missing ${JAR}. Build it with './gradlew :oneSafe6_server:server-admin:buildFatJar' on a machine with the full JDK 21 + Android SDK toolchain, then copy server-admin/build/libs/*-all.jar to addon_configs/onesafe6_server/server-admin.jar (via the Samba/SSH add-on) and Restart this App."
+    sleep 30
+    exit 1
+fi
+
+if ! bashio::config.has_value 'admin_password'; then
+    bashio::log.fatal \
+        "Empty admin_password. Open this App's Configuration tab, set a strong 'admin_password' (e.g. the output of 'openssl rand -hex 32'), Save, then Restart. It's the HTTP Basic password for the admin dashboard (username is always 'admin') and is mandatory in prod mode."
+    sleep 30
+    exit 1
+fi
+
+# ----------------------------------------------------------------------------
+# Environment for the admin server (read by the Kotlin backend, not by Ktor config).
+# ----------------------------------------------------------------------------
+
+# The admin listens on 8081 inside the container; HA Ingress (config.yaml
+# `ingress_port: 8081`) proxies the panel to it. $PORT overrides the bind port;
+# we pin it explicitly so it always matches `ingress_port`.
+export PORT=8081
+
+# prod hardens startup: the admin's check(...) aborts unless ONESAFE_ADMIN_PASSWORD
+# is set (same shape as the sync server's JwtConfig check). We always run prod here
+# so a real password is mandatory.
+export ONESAFE_SERVER_ENV=prod
+
+# Same /data volume the sync server writes. The admin reads
+# "${ONESAFE_SERVER_DATA_DIR}/onesafe.db" opened read-only (?mode=ro) — it never
+# writes and never runs SchemaUtils.create (schema ownership stays with the sync
+# server).
+export ONESAFE_SERVER_DATA_DIR=/data
+
+# Map the HA option `admin_password` onto the env var the admin actually reads
+# (ONESAFE_ADMIN_PASSWORD). The names deliberately differ: `admin_password` is the
+# operator-facing option, ONESAFE_ADMIN_PASSWORD is the server's contract.
+ONESAFE_ADMIN_PASSWORD="$(bashio::config 'admin_password')"
+export ONESAFE_ADMIN_PASSWORD
+
+# Opt-in "decrypt a safe" capability (HA option `allow_decrypt`, default off).
+# When on, the admin registers GET /api/users/{id}/decrypt-bundle, which serves a
+# user's vault ciphertext so an admin-Basic holder can brute-force the master
+# password OFFLINE — a real exposure of the synced safes. We map it onto
+# ONESAFE_ADMIN_ALLOW_DECRYPT only when explicitly enabled, and shout about it in
+# the log; left off, the route is never registered (404s like any unknown path).
+if bashio::config.true 'allow_decrypt'; then
+    export ONESAFE_ADMIN_ALLOW_DECRYPT=true
+    bashio::log.warning \
+        "allow_decrypt is ON: the admin exposes GET /api/users/{id}/decrypt-bundle, letting any holder of the admin Basic password fetch a synced vault's ciphertext and brute-force its master password OFFLINE. Leave this off unless you understand the exposure (see PROD_TODO.md §3)."
+fi
+
+# ----------------------------------------------------------------------------
+# Readiness gate: wait for the sync server to create the DB file.
+#
+# The admin server fails fast (DatabaseNotFoundException) if /data/onesafe.db is
+# absent. s6 dependency ordering (dependencies.d/onesafe-server) only orders
+# *startup* — it does NOT wait for the sync server to have created the DB — so we
+# poll for the file ourselves. This replicates the docker-compose healthcheck that
+# gated the admin container behind the sync server's `service_healthy`: the DB
+# file existing is the real readiness signal. The sync server mkdirs /data and
+# opens the DB on its first start, so this loop clears within a second or two of a
+# fresh boot, and immediately on every subsequent boot.
+# ----------------------------------------------------------------------------
+
+while ! bashio::fs.file_exists "${DB}"; do
+    bashio::log.info "Waiting for the sync server to create ${DB} ..."
+    sleep 3
+done
+
+bashio::log.info "Starting oneSafe 6 admin backoffice on :8081 via Ingress (data dir /data, read-only, prod mode)..."
+
+# Exec into java so it becomes this longrun's foreground process (replacing the
+# shell — s6 supervises java directly, signals reach it, no orphaned PID).
+#   -Xmx256m  caps the heap tighter than the sync server (512m): the admin is a
+#             lighter read-only process, and the two JVMs share one small device
+#             (Pi-class HA OS box). The rest of the JVM footprint (metaspace,
+#             threads, direct buffers) is on top.
+# The fat JAR's manifest main-class is io.ktor.server.netty.EngineMain, which
+# reads application.yaml and binds 0.0.0.0:$PORT (8081), serving the Wasm SPA from
+# its bundled web/ resources.
+exec java -Xmx256m -jar "${JAR}"
