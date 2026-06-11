@@ -1,0 +1,22 @@
+# Home Assistant add-on repository descriptor.
+#
+# Standard HA repository layout: this `repository.yaml` sits at the repo ROOT, with
+# one subdirectory per add-on next to it (here: `onesafe6_server/`).
+#
+# IMPORTANT — this is a monorepo subdirectory, not a standalone repo.
+# `hassio/` lives INSIDE the oneSafe 6 monorepo (under `oneSafe6_server/hassio/`). Home
+# Assistant's "custom repository" flow adds a repository by GIT URL and expects
+# `repository.yaml` at the root of THAT git repo with the add-on folders beside it — it
+# cannot point at a subdirectory of a larger repo. So to install via the custom-repository
+# URL flow, this `hassio/` directory must first be exported / split out into its own
+# standalone git repo (e.g. with `git subtree split`) whose root is this file.
+#
+# You do NOT need any of that for the supported dev path: drop the `onesafe6_server/`
+# folder straight into your Home Assistant `/addons/` directory (a local add-on). A local
+# `/addons/` install ignores this descriptor entirely.
+#
+# `url` points at the monorepo of origin for provenance; if/when `hassio/` is split into
+# its own repo, repoint `url` at that standalone repo so the HA store links resolve.
+name: oneSafe 6 (local add-ons)
+url: https://github.com/LunabeeStudio/oneSafe6
+maintainer: Lunabee Studio
