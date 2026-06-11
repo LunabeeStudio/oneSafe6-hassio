@@ -48,6 +48,12 @@ root:
 # -> oneSafe6_server/server-admin/build/libs/*-all.jar  (already bundles the Wasm SPA)
 ```
 
+> **Shortcut:** `./tools/server-build-hassio.sh` runs both builds and stages the jars
+> already renamed to `server.jar` / `server-admin.jar` (steps 2–3 in one). Pass
+> `--dest /path/to/mounted/addon_configs/onesafe6_server` to build straight onto the box and
+> skip step 3 entirely; `--sync-only` / `--admin-only` rebuild just one; `--skip-build`
+> re-stages without rebuilding.
+
 ### 3. Stage the JARs
 
 Copy each `*-all.jar` into this App's config folder, **renamed** exactly as below. On
