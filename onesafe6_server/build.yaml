@@ -1,0 +1,13 @@
+# Supervisor build config for the local App.
+#
+# `build_from` pins the base image the Supervisor builds FROM on the device, per
+# architecture. This App is aarch64-only (see config.yaml `arch`), so there is a
+# single entry. The Home Assistant base images ship s6-overlay v3 + bashio and
+# act as the s6 entrypoint; the Alpine-tagged variants carry the apk repos we
+# need for openjdk21-jre-headless.
+#
+# Pinned to the Alpine 3.19 HA base (a stable, widely-deployed tag) rather than
+# a floating tag so an on-device rebuild is reproducible and the JRE version
+# doesn't drift under us.
+build_from:
+  aarch64: ghcr.io/home-assistant/aarch64-base:3.19

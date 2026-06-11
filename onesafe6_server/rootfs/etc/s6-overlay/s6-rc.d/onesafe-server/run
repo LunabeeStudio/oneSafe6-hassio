@@ -1,0 +1,91 @@
+#!/usr/bin/with-contenv bashio
+# shellcheck shell=bash
+#
+# s6-overlay v3 longrun: the oneSafe 6 sync server.
+#
+# This is the one foreground process of the App. It runs the Ktor backend
+# (:oneSafe6_server) from a fat JAR that is NOT baked into the image — the
+# operator stages it by hand. See the App's Dockerfile for the why; the short
+# version is that the oneSafe6 monorepo can't build the JAR inside a clean
+# JDK-only container (Gradle needs the full Android SDK just to configure), so
+# Supervisor only ever builds a thin JRE+s6 shell on the device and the JAR is
+# mounted in at runtime.
+#
+# Where the JAR comes from:
+#   1. On a machine with the full JDK 21 + Android SDK toolchain, build it:
+#        ./gradlew :oneSafe6_server:buildFatJar      # -> oneSafe6_server/build/libs/*-all.jar
+#   2. Copy that *-all.jar into this App's config folder, renamed to server.jar.
+#      The `addon_config:rw` map (see config.yaml) mounts that folder at /config
+#      in-container; on the Home Assistant host the same folder is reachable over
+#      the Samba / SSH add-on at  addon_configs/onesafe6_server/server.jar .
+#   3. Set the `jwt_secret` option in the App's Configuration tab, then Start.
+#
+# Updating the server is therefore just "overwrite server.jar + Restart" — no
+# image rebuild, because the JAR was never in the image.
+#
+# As an s6 longrun the process MUST stay in the foreground, so this script ends
+# with `exec java ...` (no &, no daemonising). When java exits, s6 restarts it.
+
+# Path to the mounted fat JAR. /config is the `addon_config:rw` mount.
+readonly JAR=/config/server.jar
+
+# ----------------------------------------------------------------------------
+# Fail-fast preconditions.
+#
+# Two things must be true before the server can usefully start: the JAR has to
+# be staged, and a jwt_secret has to be configured (the server forces a prod
+# startup check below that hard-aborts without it). If either is missing we log
+# ONE actionable line telling the operator exactly what to do, then throttle and
+# exit non-zero. s6 will retry the service on a timer — exiting (rather than
+# spinning) keeps it from a tight crash loop, and the service self-heals the
+# moment the JAR is dropped in / the secret is set, with no manual restart.
+#
+# The ~30s sleep is the throttle: it bounds the retry rate so the supervisor log
+# isn't flooded while the operator is still copying the file over Samba.
+# ----------------------------------------------------------------------------
+
+if ! bashio::fs.file_exists "${JAR}"; then
+    bashio::log.fatal \
+        "Missing ${JAR}. Build it with './gradlew :oneSafe6_server:buildFatJar' on a machine with the full JDK 21 + Android SDK toolchain, then copy build/libs/*-all.jar to addon_configs/onesafe6_server/server.jar (via the Samba/SSH add-on) and Restart this App."
+    sleep 30
+    exit 1
+fi
+
+if ! bashio::config.has_value 'jwt_secret'; then
+    bashio::log.fatal \
+        "Empty jwt_secret. Open this App's Configuration tab, set a strong 'jwt_secret' (e.g. the output of 'openssl rand -hex 32'), Save, then Restart. It signs the server's JWTs and is mandatory in prod mode."
+    sleep 30
+    exit 1
+fi
+
+# ----------------------------------------------------------------------------
+# Environment for the server (read by the Kotlin backend, not by Ktor config).
+# ----------------------------------------------------------------------------
+
+# prod hardens startup: JwtConfig.kt's check(...) aborts the server unless
+# ONESAFE_JWT_SECRET is set, and forbids the weak "dev_only_super_secret"
+# fallback. We always run prod here so a real secret is mandatory.
+export ONESAFE_SERVER_ENV=prod
+
+# All persisted state lives flat under /data: ServerStorage.dataDir reads this
+# var and DatabaseFactory opens "${ONESAFE_SERVER_DATA_DIR}/onesafe.db" (it
+# mkdirs the parent), with encrypted blobs alongside. /data is the App's own
+# persistent volume, so the DB survives Restart + container recreation and is
+# captured in a Home Assistant backup of the App.
+export ONESAFE_SERVER_DATA_DIR=/data
+
+# Map the HA option `jwt_secret` onto the env var the server actually reads
+# (ONESAFE_JWT_SECRET). The names deliberately differ: `jwt_secret` is the
+# operator-facing option, ONESAFE_JWT_SECRET is the server's contract.
+ONESAFE_JWT_SECRET="$(bashio::config 'jwt_secret')"
+export ONESAFE_JWT_SECRET
+
+bashio::log.info "Starting oneSafe 6 sync server on :8080 (data dir /data, prod mode)..."
+
+# Exec into java so it becomes this longrun's foreground process (replacing the
+# shell — s6 supervises java directly, signals reach it, no orphaned PID).
+#   -Xmx512m  caps the heap for a small device (Pi-class HA OS box); the rest of
+#             the JVM footprint (metaspace, threads, direct buffers) is on top.
+# The fat JAR's manifest main-class is io.ktor.server.netty.EngineMain, which
+# reads application.yaml and binds 0.0.0.0:8080.
+exec java -Xmx512m -jar "${JAR}"

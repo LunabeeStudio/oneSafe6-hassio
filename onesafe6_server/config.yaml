@@ -1,0 +1,56 @@
+# Home Assistant App manifest for the oneSafe 6 sync server.
+#
+# This is the tracer-bullet slice: the sync server alone, on a published port,
+# running a hand-staged fat JAR mounted from the App's config folder. No admin
+# process yet (that's a later slice — do not add ingress / admin options here).
+
+name: oneSafe 6 Sync Server
+# Pinned version. Bump on any change to this package (Dockerfile / run script /
+# manifest). It is independent of the server JAR's own version: the JAR is
+# mounted, not baked, so "update the server" is "overwrite server.jar + Restart"
+# and does NOT require bumping this or rebuilding the image.
+version: "0.1.0"
+slug: onesafe6_server
+description: >-
+  Self-hosted oneSafe 6 sync server. Stores already-encrypted item blobs and
+  serves them back to your other devices. Build the fat JAR on a toolchain
+  machine, drop it in this App's config folder as server.jar, set jwt_secret,
+  and start.
+
+# aarch64-only: this is the architecture of the Home Assistant OS boxes we
+# target (Pi-class / ARM64). build.yaml pins a matching base image.
+arch:
+  - aarch64
+
+# init: false — the Home Assistant base image already provides s6-overlay v3 as
+# the container entrypoint (it boots our `onesafe-server` longrun). Setting this
+# to true would make the Supervisor inject its own legacy init and break the s6
+# service tree.
+init: false
+
+# Publish the server's fixed container port (8080) to the host. The default host
+# port is 8080; the operator can remap it in the App's Network panel without
+# touching this file. The server always listens on 8080 inside the container
+# (application.yaml), so only the host side is variable.
+ports:
+  "8080/tcp": 8080
+ports_description:
+  "8080/tcp": oneSafe 6 sync API (point your oneSafe client at http://<ha-host>:<host-port>)
+
+# `addon_config:rw` gives this App a private, writable config folder mounted at
+# /config in-container. The operator stages the fat JAR there as server.jar; on
+# the host it is reachable via the Samba / SSH add-on at
+# addon_configs/onesafe6_server/. The s6 run script execs /config/server.jar.
+map:
+  - addon_config:rw
+
+# Operator-facing options. `jwt_secret` is the HMAC secret the server uses to
+# sign JWTs; the run script maps it onto the ONESAFE_JWT_SECRET env var the
+# server actually reads, and runs the server in prod mode so a non-empty value
+# is mandatory (an empty one is caught with an actionable fatal log).
+options:
+  jwt_secret: ""
+schema:
+  # `password` renders a masked input in the UI and keeps the secret out of
+  # plain sight in the App configuration screen.
+  jwt_secret: password
