@@ -11,7 +11,7 @@ name: oneSafe 6 Server
 # manifest). It is independent of the server JARs' own versions: the JARs are
 # mounted, not baked, so "update the server" is "overwrite the .jar + Restart"
 # and does NOT require bumping this or rebuilding the image.
-version: "0.2.0"
+version: "0.2.1"
 slug: onesafe6_server
 description: >-
   Self-hosted oneSafe 6 server: a sync server that stores already-encrypted item
